@@ -2,6 +2,8 @@
 
 Go client library for the [Moonraker](https://moonraker.readthedocs.io/) API — the control API for [Klipper](https://www.klipper3d.org/) 3D printer firmware.
 
+> AI Generated.
+
 ## Features
 
 - Server, machine and configuration information
