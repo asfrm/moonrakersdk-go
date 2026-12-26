@@ -35,39 +35,36 @@ func (m *Moonraker) Connect(ctx context.Context) error {
 
 // WaitForKlippy waits for Klipper to be ready with timeout.
 func (m *Moonraker) WaitForKlippy(ctx context.Context, timeout time.Duration) error {
-	deadline := time.Now().Add(timeout)
-	for time.Now().Before(deadline) {
+	ctx, cancel := context.WithTimeout(ctx, timeout)
+	defer cancel()
+
+	for {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		info, err := m.Server.GetInfo(ctx)
+		if deadlineErr := ctx.Err(); deadlineErr != nil {
+			return deadlineErr
+		}
+		if err == nil {
+			switch info.KlippyState {
+			case KlippyStateReady:
+				return nil
+			case KlippyStateError, KlippyStateShutdown, KlippyStateDisconnected:
+				return &APIError{
+					StatusCode: 500,
+					Message:    "klipper in state: " + info.KlippyState,
+				}
+			}
+		}
+
+		retry := time.NewTimer(2 * time.Second)
 		select {
 		case <-ctx.Done():
+			retry.Stop()
 			return ctx.Err()
-		default:
+		case <-retry.C:
 		}
-
-		info, err := m.Server.GetInfo(ctx)
-		if err != nil {
-			time.Sleep(2 * time.Second)
-			continue
-		}
-
-		switch info.KlippyState {
-		case KlippyStateReady:
-			return nil
-		case KlippyStateError, KlippyStateShutdown, KlippyStateDisconnected:
-			return &APIError{
-				StatusCode: 500,
-				Message:    "klipper in state: " + info.KlippyState,
-			}
-		case KlippyStateStartup:
-			time.Sleep(2 * time.Second)
-			continue
-		default:
-			time.Sleep(2 * time.Second)
-		}
-	}
-
-	return &APIError{
-		StatusCode: 504,
-		Message:    "timeout waiting for klipper to be ready",
 	}
 }
 
@@ -91,7 +88,8 @@ func (m *Moonraker) GetFileMetadata(ctx context.Context, filename string) (*File
 	return m.Files.GetFileMetadata(ctx, filename)
 }
 
-// UploadAndPrint uploads and starts printing.
+// UploadAndPrint uploads a file and asks Moonraker to start printing.
+// Use Files.Upload to inspect whether Moonraker started or queued the file.
 func (m *Moonraker) UploadAndPrint(ctx context.Context, opts UploadOptions) error {
 	opts.StartPrint = true
 	_, err := m.Files.Upload(ctx, opts)

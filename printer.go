@@ -30,16 +30,21 @@ func (s *PrinterService) ListObjects(ctx context.Context) ([]string, error) {
 
 // QueryObjectsWithParams is a flexible version for querying objects.
 func (s *PrinterService) QueryObjectsWithParams(ctx context.Context, objectNames []string) (*PrinterObjectsQuery, error) {
-	params := url.Values{}
-	for _, obj := range objectNames {
-		params.Add("objects", obj)
+	params := make([]string, 0, len(objectNames))
+	for _, objectName := range objectNames {
+		params = append(params, url.QueryEscape(objectName))
 	}
-
-	path := "/printer/objects/query?" + params.Encode()
+	path := "/printer/objects/query"
+	if len(params) != 0 {
+		path += "?" + strings.Join(params, "&")
+	}
 
 	var result PrinterObjectsQuery
 	if err := s.client.doRequest(ctx, "GET", path, nil, &result); err != nil {
 		return nil, fmt.Errorf("failed to query objects: %w", err)
+	}
+	if result.Status == nil {
+		return nil, fmt.Errorf("printer objects response missing status")
 	}
 	return &result, nil
 }
@@ -64,16 +69,8 @@ func (s *PrinterService) EmergencyStop(ctx context.Context) error {
 }
 
 // GetStatus fetches comprehensive printer status.
-//
-// Uses the direct object-name-as-query-param format
-// (e.g. ?webhooks&print_stats&toolhead) which is required by many
-// Moonraker installations (Creality K1, etc.) that return null for
-// the standard ?objects=webhooks format.
 func (s *PrinterService) GetStatus(ctx context.Context) (*PrinterStatus, error) {
-	status := &PrinterStatus{}
-
-	// Objects to query — using the object name as the query param key.
-	objects := []string{
+	query, err := s.QueryObjectsWithParams(ctx, []string{
 		"webhooks",
 		"print_stats",
 		"display_status",
@@ -82,20 +79,13 @@ func (s *PrinterService) GetStatus(ctx context.Context) (*PrinterStatus, error) 
 		"fan",
 		"extruder",
 		"heater_bed",
-	}
-
-	params := url.Values{}
-	for _, obj := range objects {
-		params.Set(obj, "")
-	}
-	// Build bare param names (no `=`) — required by many Moonraker
-	// installations (Creality K1, etc.) that reject `key=` format.
-	path := "/printer/objects/query?" + strings.Join(objects, "&")
-
-	var result map[string]interface{}
-	if err := s.client.doRequest(ctx, "GET", path, nil, &result); err != nil {
+	})
+	if err != nil {
 		return nil, fmt.Errorf("failed to query printer status: %w", err)
 	}
+
+	result := query.Status
+	status := &PrinterStatus{}
 
 	// Parse webhooks
 	if v, ok := result["webhooks"].(map[string]interface{}); ok {
@@ -188,6 +178,9 @@ func (s *PrinterService) GetStatus(ctx context.Context) (*PrinterStatus, error) 
 		}
 	}
 
+	if strings.TrimSpace(status.PrintState) == "" {
+		return nil, fmt.Errorf("printer status missing print_stats.state")
+	}
 	if status.Progress > 0 && status.PrintDuration > 0 {
 		totalTime := status.PrintDuration / float64(status.Progress/100)
 		status.TimeLeft = int64(totalTime - status.PrintDuration)

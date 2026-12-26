@@ -62,15 +62,39 @@ type FileThumbnail struct {
 
 // FileInfo represents basic file information.
 type FileInfo struct {
-	Path     string  `json:"path"`
-	Filename string  `json:"filename"`
-	Size     int64   `json:"size"`
-	Modified float64 `json:"modified"`
+	Path        string  `json:"path"`
+	Filename    string  `json:"filename"`
+	Size        int64   `json:"size"`
+	Modified    float64 `json:"modified"`
+	Permissions string  `json:"permissions"`
 }
 
-// FileListResponse represents the response from file list endpoint.
+// FileListResponse holds the array from the file list result.
 type FileListResponse struct {
 	Files []FileInfo `json:"files"`
+}
+
+// FileItem describes the file affected by an upload or deletion.
+type FileItem struct {
+	Root        string  `json:"root"`
+	Path        string  `json:"path"`
+	Size        int64   `json:"size"`
+	Modified    float64 `json:"modified"`
+	Permissions string  `json:"permissions"`
+}
+
+// UploadResult describes the stored file and the disposition of a print request.
+type UploadResult struct {
+	Item         FileItem `json:"item"`
+	PrintStarted bool     `json:"print_started"`
+	PrintQueued  bool     `json:"print_queued"`
+	Action       string   `json:"action"`
+}
+
+// DeleteResult describes the deleted file.
+type DeleteResult struct {
+	Item   FileItem `json:"item"`
+	Action string   `json:"action"`
 }
 
 // TemperatureStoreEntry represents a temperature sensor history.

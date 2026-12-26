@@ -32,10 +32,14 @@ func WithAPIKey(apiKey string) ClientOption {
 	}
 }
 
-// WithHTTPClient sets a custom HTTP client.
+// WithHTTPClient uses a copy of the supplied client settings.
+// Moonraker requests always stop at redirects.
 func WithHTTPClient(client *http.Client) ClientOption {
 	return func(c *Client) {
-		c.httpClient = client
+		if client != nil {
+			custom := *client
+			c.httpClient = &custom
+		}
 	}
 }
 
@@ -59,6 +63,10 @@ func NewClient(baseURL string, opts ...ClientOption) *Client {
 		opt(c)
 	}
 
+	c.httpClient.CheckRedirect = func(*http.Request, []*http.Request) error {
+		return http.ErrUseLastResponse
+	}
+
 	return c
 }
 
@@ -71,14 +79,13 @@ func (c *Client) IsConnected() bool {
 
 // GetServerInfo fetches and caches server info.
 func (c *Client) GetServerInfo(ctx context.Context) (*ServerInfo, error) {
-	c.mu.Lock()
-	defer c.mu.Unlock()
-
 	var info ServerInfo
 	if err := c.doRequest(ctx, http.MethodGet, "/server/info", nil, &info); err != nil {
 		return nil, err
 	}
 
+	c.mu.Lock()
+	defer c.mu.Unlock()
 	c.connected = info.KlippyConnected
 	c.lastInfo = &info
 	return &info, nil
@@ -91,85 +98,32 @@ func (c *Client) GetLastInfo() *ServerInfo {
 	return c.lastInfo
 }
 
-// doRequest performs an HTTP request with proper error handling and response parsing.
+const maxResponseBytes = 1 << 20
+
+// doRequest performs a JSON API request whose response uses a result envelope.
 func (c *Client) doRequest(ctx context.Context, method, path string, body interface{}, result interface{}) error {
 	var reqBody io.Reader
-	var contentType string
-
 	if body != nil {
-		if buf, ok := body.(*bytes.Buffer); ok {
-			reqBody = buf
-		} else {
-			jsonData, err := json.Marshal(body)
-			if err != nil {
-				return fmt.Errorf("failed to marshal request body: %w", err)
-			}
-			reqBody = bytes.NewReader(jsonData)
-			contentType = "application/json"
+		data, err := json.Marshal(body)
+		if err != nil {
+			return fmt.Errorf("failed to marshal request body: %w", err)
 		}
+		reqBody = bytes.NewReader(data)
 	}
 
 	req, err := http.NewRequestWithContext(ctx, method, c.baseURL+path, reqBody)
 	if err != nil {
 		return fmt.Errorf("failed to create request: %w", err)
 	}
-
-	if contentType != "" {
-		req.Header.Set("Content-Type", contentType)
+	if reqBody != nil {
+		req.Header.Set("Content-Type", "application/json")
 	}
-
-	if c.apiKey != "" {
-		req.Header.Set("X-Api-Key", c.apiKey)
-	}
-
-	resp, err := c.httpClient.Do(req)
-	if err != nil {
-		return fmt.Errorf("request failed: %w", err)
-	}
-	defer func() { _ = resp.Body.Close() }()
-
-	respBody, err := io.ReadAll(resp.Body)
-	if err != nil {
-		return fmt.Errorf("failed to read response body: %w", err)
-	}
-
-	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
-		return &APIError{
-			StatusCode: resp.StatusCode,
-			Message:    string(respBody),
-		}
-	}
-
-	if result != nil {
-		var wrapper struct {
-			Result json.RawMessage `json:"result"`
-		}
-		if err := json.Unmarshal(respBody, &wrapper); err != nil {
-			if err := json.Unmarshal(respBody, result); err != nil {
-				return fmt.Errorf("failed to parse response: %w", err)
-			}
-			return nil
-		}
-
-		if len(wrapper.Result) > 0 {
-			if err := json.Unmarshal(wrapper.Result, result); err != nil {
-				return fmt.Errorf("failed to parse result: %w", err)
-			}
-		}
-	}
-
-	return nil
+	return c.execute(req, result, false)
 }
 
-// doRequestForm performs a form-data request (for uploads).
-func (c *Client) doRequestForm(ctx context.Context, method, path string, body *bytes.Buffer, contentType string, result interface{}) error {
-	req, err := http.NewRequestWithContext(ctx, method, c.baseURL+path, body)
-	if err != nil {
-		return fmt.Errorf("failed to create request: %w", err)
-	}
-
-	req.Header.Set("Content-Type", contentType)
-
+// execute accepts bare JSON only for file transfer endpoints, which may omit
+// the result envelope used by regular Moonraker API routes.
+func (c *Client) execute(req *http.Request, result interface{}, allowBareResult bool) error {
 	if c.apiKey != "" {
 		req.Header.Set("X-Api-Key", c.apiKey)
 	}
@@ -180,36 +134,36 @@ func (c *Client) doRequestForm(ctx context.Context, method, path string, body *b
 	}
 	defer func() { _ = resp.Body.Close() }()
 
-	respBody, err := io.ReadAll(resp.Body)
+	respBody, err := io.ReadAll(io.LimitReader(resp.Body, maxResponseBytes+1))
 	if err != nil {
 		return fmt.Errorf("failed to read response body: %w", err)
 	}
-
+	if len(respBody) > maxResponseBytes {
+		return fmt.Errorf("response exceeds %d bytes", maxResponseBytes)
+	}
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
-		return &APIError{
-			StatusCode: resp.StatusCode,
-			Message:    string(respBody),
-		}
+		return &APIError{StatusCode: resp.StatusCode, Message: string(respBody)}
+	}
+	if result == nil {
+		return nil
 	}
 
-	if result != nil {
-		var wrapper struct {
-			Result json.RawMessage `json:"result"`
-		}
-		if err := json.Unmarshal(respBody, &wrapper); err != nil {
-			if err := json.Unmarshal(respBody, result); err != nil {
-				return fmt.Errorf("failed to parse response: %w", err)
-			}
-			return nil
-		}
-
-		if len(wrapper.Result) > 0 {
-			if err := json.Unmarshal(wrapper.Result, result); err != nil {
-				return fmt.Errorf("failed to parse result: %w", err)
-			}
-		}
+	var envelope struct {
+		Result json.RawMessage `json:"result"`
 	}
-
+	if err := json.Unmarshal(respBody, &envelope); err != nil {
+		return fmt.Errorf("failed to parse response: %w", err)
+	}
+	payload := envelope.Result
+	if allowBareResult && len(payload) == 0 {
+		payload = bytes.TrimSpace(respBody)
+	}
+	if len(payload) == 0 || bytes.Equal(payload, []byte("null")) {
+		return fmt.Errorf("Moonraker response missing result")
+	}
+	if err := json.Unmarshal(payload, result); err != nil {
+		return fmt.Errorf("failed to parse result: %w", err)
+	}
 	return nil
 }
 
